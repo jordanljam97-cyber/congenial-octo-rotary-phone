@@ -1,0 +1,683 @@
+#!/usr/bin/env python3
+# greg_v4.py — Greg V4 (single-file, minimal edits from your v3)
+# Replace TELEGRAM_BOT_TOKEN and TARGET_CHANNEL_ID before running.
+
+import os, time, json, threading, requests
+import telebot
+from datetime import datetime, timezone
+from html import escape as esc
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+
+# --------- CONFIG (placeholders - replace when ready) ----------
+TELEGRAM_BOT_TOKEN = "8456426647:AAEwLcX1FsJAqMEa9oIOyXadQdmLbzVFCBY"
+TARGET_CHANNEL_ID = -1003079518024  # integer placeholder
+STATE_FILE = "greg_v4_state.json"
+
+# DexScreener endpoints (per docs)
+DEX_BOOSTS_API   = "https://api.dexscreener.com/token-boosts/latest/v1?chainId=solana"
+DEX_CTOS_API     = "https://api.dexscreener.com/community-takeovers/latest/v1?chainId=solana"
+DEX_PROFILES_API = "https://api.dexscreener.com/token-profiles/latest/v1?chainId=solana"
+DEX_ADS_API      = "https://api.dexscreener.com/ads/latest/v1?chainId=solana"
+DEX_TOKEN_PAIRS_API = "https://api.dexscreener.com/token-pairs/v1"
+
+SCAN_INTERVAL = 10           # seconds between scans (you had 5)
+POST_30MIN = 30 * 60         # summary interval
+MAX_LAST = 5
+TELEGRAM_SEND_DELAY = 0.9
+
+bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN, parse_mode="HTML")
+AUTO_MODE = True
+
+# ---------------- state ----------------
+state = {
+    "posted": { "boost": [], "cto": [], "profile": [], "ad": [] },  # last posted addresses per type
+    "tracked": {},         # addr -> { initial_mcap, last_step, last_msg_id }
+    "history": {},         # addr -> [[ts, mcap], ...]
+    "last_summary_ts": 0
+}
+HISTORY_MAX = 300
+
+# ---------------- helpers ----------------
+def now_ts():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+def log(s):
+    print(f"[{now_ts()}] {s}")
+
+def safe_get_json(url, timeout=8):
+    try:
+        r = requests.get(url, timeout=timeout)
+        r.raise_for_status()
+        return r.json()
+    except Exception as e:
+        log(f"HTTP GET failed: {url} -> {e}")
+        return None
+
+def save_state():
+    try:
+        with open(STATE_FILE, "w") as f:
+            json.dump(state, f)
+        log("State saved.")
+    except Exception as e:
+        log(f"Save failed: {e}")
+
+def load_state():
+    if not os.path.exists(STATE_FILE):
+        return
+    try:
+        with open(STATE_FILE, "r") as f:
+            s = json.load(f)
+        # keep structure compatibility
+        state["posted"] = s.get("posted", state["posted"])
+        state["tracked"] = s.get("tracked", state["tracked"])
+        state["history"] = s.get("history", state["history"])
+        state["last_summary_ts"] = s.get("last_summary_ts", 0)
+        log("State loaded.")
+    except Exception as e:
+        log(f"Load failed: {e}")
+
+def dex_pair_url(addr):
+    return f"https://dexscreener.com/solana/{addr}"
+
+def gmgn_url(addr):
+    return f"https://gmgn.ai/sol/token/{addr}"
+
+def make_buttons(addr):
+    kb = InlineKeyboardMarkup()
+    try:
+        kb.row(
+            InlineKeyboardButton("🔗 DexScreener", url=dex_pair_url(addr)),
+            InlineKeyboardButton("🪙 GMGN", url=gmgn_url(addr))
+        )
+    except Exception:
+        pass
+    return kb
+
+# resilient extraction for endpoints returning list or dict
+def as_list(resp, *possible_keys):
+    if not resp:
+        return []
+    if isinstance(resp, list):
+        return resp
+    if isinstance(resp, dict):
+        for k in possible_keys:
+            if k in resp and isinstance(resp[k], list):
+                return resp[k]
+        # fallback: look for top-level list value
+        for v in resp.values():
+            if isinstance(v, list):
+                return v
+    return []
+
+def enrich_from_pairs(token_addr):
+    """Best-effort enrich: token name, symbol, priceUsd, marketCap."""
+    if not token_addr:
+        return {}
+    url = f"{DEX_TOKEN_PAIRS_API}/solana/{token_addr}"
+    data = safe_get_json(url)
+    if not data:
+        return {}
+    # data may be dict or list
+    pairs = as_list(data, "pairs")
+    if not pairs:
+        return {}
+    p = pairs[0] if pairs else {}
+    base = p.get("baseToken") or {}
+    try:
+        return {
+            "name": base.get("name") or base.get("symbol") or "Unknown",
+            "symbol": base.get("symbol") or "???",
+            "priceUsd": float(p.get("priceUsd") or 0),
+            "marketCap": float(p.get("marketCap") or 0),
+            "pairAddress": p.get("pairAddress") or token_addr,
+            "url": p.get("url") or dex_pair_url(token_addr)
+        }
+    except Exception:
+        return {}
+
+def add_history(addr, mcap):
+    if not addr:
+        return
+    q = state["history"].get(addr) or []
+    q.append([time.time(), float(mcap or 0)])
+    if len(q) > HISTORY_MAX:
+        q = q[-HISTORY_MAX:]
+    state["history"][addr] = q
+
+def pct_change(addr, minutes):
+    q = state["history"].get(addr)
+    if not q or len(q) < 2:
+        return None
+    cutoff = time.time() - minutes*60
+    past_val = None
+    for ts, val in q:
+        if ts <= cutoff:
+            past_val = val
+            break
+    if past_val is None:
+        return None
+    cur = q[-1][1]
+    if past_val <= 0:
+        return None
+    return ((cur - past_val) / past_val) * 100.0
+
+# ---------------- fetchers ----------------
+def fetch_generic(url, keys_for_list):
+    data = safe_get_json(url)
+    return as_list(data, *keys_for_list)
+
+def fetch_boosts(limit=MAX_LAST):
+    boosts = fetch_generic(DEX_BOOSTS_API, ("boosts","data"))
+    # filter solana just in case
+    sol = [b for b in boosts if str((b.get("chain") or b.get("chainId") or "")).lower() == "solana"]
+    return sol[:limit]
+
+def fetch_ctos(limit=MAX_LAST):
+    ctos = fetch_generic(DEX_CTOS_API, ("takeovers","data"))
+    sol = [c for c in ctos if str((c.get("chain") or c.get("chainId") or "")).lower() == "solana"]
+    return sol[:limit]
+
+def fetch_profiles(limit=MAX_LAST):
+    profs = fetch_generic(DEX_PROFILES_API, ("profiles","data","tokenProfiles"))
+    sol = [p for p in profs if str((p.get("chain") or p.get("chainId") or "")).lower() == "solana"]
+    return sol[:limit]
+
+def fetch_ads(limit=MAX_LAST):
+    ads = fetch_generic(DEX_ADS_API, ("ads","data","orders"))
+    sol = [a for a in ads if str((a.get("chain") or a.get("chainId") or a.get("chain") or "")).lower() == "solana"]
+    return sol[:limit]
+
+# ---------------- formatters ----------------
+def safe_name_sym_from_meta(meta, fallback_name, fallback_sym="???"):
+    name = meta.get("name") if meta else None
+    sym = meta.get("symbol") if meta else None
+    return (name or fallback_name or "Unknown", sym or fallback_sym)
+
+def build_boost_card(b):
+    addr = b.get("tokenAddress") or b.get("token") or b.get("address") or ""
+    meta = enrich_from_pairs(addr) or {}
+    name, sym = safe_name_sym_from_meta(meta, b.get("tokenName") or b.get("tokenSymbol"))
+    price = meta.get("priceUsd") or b.get("priceUsd") or 0
+    mcap = meta.get("marketCap") or b.get("marketCap") or 0
+    note = b.get("note") or b.get("type") or "Paid Boost"
+    # format like you requested with pair data visible
+    text = (
+        f"🚀 <b>Boost — {esc(str(name))} ({esc(str(sym))})</b>\n"
+        f"💸 <i>{esc(str(note))}</i>\n\n"
+        f"💰 ${float(price):.6f} | 🏦 ${float(mcap):,.0f}\n"
+        f"📈 5m: {format_pct(pct_change(addr,5))} | 30m: {format_pct(pct_change(addr,30))}\n\n"
+        f"🔗 Dex: {dex_pair_url(addr)}\n"
+        f"🪙 GMGN: {gmgn_url(addr)}\n\n"
+        f"🕓 Reported: {now_ts()}"
+    )
+    return addr, text
+
+def build_cto_card(c):
+    addr = c.get("tokenAddress") or c.get("token") or c.get("address") or ""
+    meta = enrich_from_pairs(addr) or {}
+    name, sym = safe_name_sym_from_meta(meta, c.get("tokenName"))
+    price = meta.get("priceUsd") or c.get("priceUsd") or 0
+    mcap = meta.get("marketCap") or c.get("marketCap") or 0
+    note = c.get("note") or "Community Takeover"
+    text = (
+        f"🧠 <b>CTO — {esc(str(name))} ({esc(str(sym))})</b>\n"
+        f"🧩 <i>{esc(str(note))}</i>\n\n"
+        f"💰 ${float(price):.6f} | 🏦 ${float(mcap):,.0f}\n\n"
+        f"🔗 Dex: {dex_pair_url(addr)}\n"
+        f"🪙 GMGN: {gmgn_url(addr)}\n\n"
+        f"🕓 Reported: {now_ts()}"
+    )
+    return addr, text
+
+def build_profile_card(p):
+    # Profile item: paid DEX profile -> "X just paid DEX!"
+    addr = p.get("tokenAddress") or p.get("token") or p.get("address") or ""
+    meta = enrich_from_pairs(addr) or {}
+    name, sym = safe_name_sym_from_meta(meta, p.get("tokenName"))
+    price = meta.get("priceUsd") or p.get("priceUsd") or 0
+    mcap = meta.get("marketCap") or p.get("marketCap") or 0
+    note = p.get("note") or "Paid DEX/Profile"
+    text = (
+        f"💊 <b>{esc(str(name))} ({esc(str(sym))}) — Paid DEX</b>\n"
+        f"💸 <i>{esc(str(note))}</i>\n\n"
+        f"💰 ${float(price):.6f} | 🏦 ${float(mcap):,.0f}\n\n"
+        f"🔗 Dex: {dex_pair_url(addr)}\n"
+        f"🪙 GMGN: {gmgn_url(addr)}\n\n"
+        f"🕓 Reported: {now_ts()}"
+    )
+    return addr, text
+
+def build_ad_card(a):
+    addr = a.get("tokenAddress") or a.get("token") or a.get("address") or ""
+    meta = enrich_from_pairs(addr) or {}
+    name, sym = safe_name_sym_from_meta(meta, a.get("tokenName"))
+    price = meta.get("priceUsd") or a.get("priceUsd") or 0
+    mcap = meta.get("marketCap") or a.get("marketCap") or 0
+    typ = a.get("type") or a.get("adType") or "Ad"
+    # sometimes ads include paymentTimestamp
+    paid_ts = a.get("paymentTimestamp") or a.get("paidAt") or None
+    paid_str = ""
+    if paid_ts:
+        try:
+            # many timestamps from DexScreener are ms
+            paid_val = int(paid_ts)
+            if paid_val > 1e12:  # ms
+                dt = datetime.fromtimestamp(paid_val / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+            else:
+                dt = datetime.fromtimestamp(paid_val, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+            paid_str = f"\nPaid: {dt}"
+        except Exception:
+            paid_str = ""
+    text = (
+        f"💰 <b>Ad — {esc(str(name))} ({esc(str(sym))})</b>\n"
+        f"🪪 <i>{esc(str(typ))}</i>\n\n"
+        f"💰 ${float(price):.6f} | 🏦 ${float(mcap):,.0f}{paid_str}\n\n"
+        f"🔗 Dex: {dex_pair_url(addr)}\n"
+        f"🪙 GMGN: {gmgn_url(addr)}\n\n"
+        f"🕓 Reported: {now_ts()}"
+    )
+    return addr, text
+
+def format_pct(val):
+    if val is None:
+        return "N/A"
+    try:
+        return f"{val:+.2f}%"
+    except Exception:
+        return "N/A"
+
+def format_pct_short(val):
+    if val is None:
+        return "N/A"
+    return f"{val:+.0f}%"
+
+def format_pct(v):
+    return "N/A" if v is None else f"{v:+.2f}%"
+
+# ---------------- posting helpers ----------------
+def post_single(type_name, addr, text):
+    kb = make_buttons(addr)
+    try:
+        msg = bot.send_message(TARGET_CHANNEL_ID, text, reply_markup=kb, disable_web_page_preview=True)
+        time.sleep(TELEGRAM_SEND_DELAY)
+        # save last msg id for replies on surge
+        state["tracked"].setdefault(addr, {})
+        state["tracked"][addr]["last_msg_id"] = msg.message_id
+        save_state()
+        log(f"Posted {type_name} single: {addr}")
+    except Exception as e:
+        log(f"Telegram send failed for {type_name} {addr}: {e}")
+
+def post_combined_summary(items):
+    """items: list of dicts with 'addr','type','name','symbol','price','mcap','url' etc.
+       If there is more than 1 pair include links under each name (per request)."""
+    if not items:
+        return
+    lines = ["🌿 <b>Greg — Last 5 (Boosts / CTOs / Profiles / Ads)</b>\n(30-min summary)\n"]
+    addrs = []
+    for it in items[:MAX_LAST]:
+        addr = it.get("addr") or it.get("tokenAddress") or ""
+        addrs.append(addr)
+        name = esc(it.get("name") or "Unknown")
+        sym = esc(it.get("symbol") or "???")
+        price = it.get("price") or 0
+        mcap = it.get("mcap") or 0
+        t = it.get("type") or "boost"
+        emoji = {"boost":"🚀","cto":"🧠","profile":"💊","ad":"💰"}.get(t,"🔔")
+        lines.append(f"{emoji} <b>{name} ({sym})</b>\n💰 ${float(price):.6f} | 🏦 ${float(mcap):,.0f}\n🔗 {dex_pair_url(addr)} | GMGN: {gmgn_url(addr)}\n")
+    lines.append(f"🕓 Reported: {now_ts()}")
+    text = "\n".join(lines)
+    try:
+        bot.send_message(TARGET_CHANNEL_ID, text, disable_web_page_preview=True)
+        time.sleep(TELEGRAM_SEND_DELAY)
+        # update posted lists for types included
+        # (we'll update specific posted lists separately in caller)
+        state["last_summary_ts"] = time.time()
+        save_state()
+        log("Posted 30-min combined summary")
+    except Exception as e:
+        log(f"Failed posting summary: {e}")
+
+# ---------------- core processing ----------------
+def handle_and_track(addr, mcap):
+    """Add history and initialize tracked dict with initial mcap if unknown."""
+    add_history(addr, mcap)
+    if addr not in state["tracked"]:
+        state["tracked"][addr] = {"initial_mcap": float(mcap or 0), "last_step": 0, "last_msg_id": None}
+
+def check_and_post_surge(addr, meta_mcap):
+    """Check 50% increments vs initial and post surge alerts (reply to last message if possible)."""
+    if not addr:
+        return
+    try:
+        tr = state["tracked"].get(addr) or {}
+        init = float(tr.get("initial_mcap") or meta_mcap or 0)
+        cur = float(meta_mcap or 0)
+        if init <= 0 or cur <= 0:
+            return
+        ratio = cur / init
+        steps = int((ratio - 1.0) // 0.5)
+        if steps > tr.get("last_step", 0):
+            tr["last_step"] = steps
+            total_pct = (ratio - 1.0) * 100.0
+            name = esc((tr.get("name") or "")) or ""
+            sym = esc((tr.get("symbol") or "")) or ""
+            txt = (f"🚨 <b>{esc(tr.get('name') or '')} ({esc(tr.get('symbol') or '')}) — Surge Alert</b>\n"
+                   f"Market cap +{total_pct:.0f}% since first seen. 🧨\n🏦 ${cur:,.0f}\n🕓 {now_ts()}")
+            reply_id = tr.get("last_msg_id")
+            try:
+                if reply_id:
+                    msg = bot.send_message(TARGET_CHANNEL_ID, txt, reply_to_message_id=reply_id, reply_markup=make_buttons(addr), disable_web_page_preview=True)
+                else:
+                    msg = bot.send_message(TARGET_CHANNEL_ID, txt, reply_markup=make_buttons(addr), disable_web_page_preview=True)
+                time.sleep(TELEGRAM_SEND_DELAY)
+                tr["last_msg_id"] = msg.message_id
+                state["tracked"][addr] = tr
+                save_state()
+                log(f"Surge alert posted for {addr}: +{total_pct:.0f}%")
+            except Exception as e:
+                log(f"Failed posting surge alert for {addr}: {e}")
+    except Exception as e:
+        log(f"check_and_post_surge error for {addr}: {e}")
+
+# ---------------- main processors per type ----------------
+def process_boosts_once():
+    boosts = fetch_boosts(MAX_LAST)
+    if not boosts:
+        return []
+    # new detection
+    new_items = []
+    for b in boosts:
+        addr = b.get("tokenAddress") or b.get("token") or b.get("address")
+        if not addr:
+            continue
+        meta = enrich_from_pairs(addr) or {}
+        mcap = float(meta.get("marketCap") or b.get("marketCap") or 0)
+        # record name & symbol in tracked for later surge messages
+        state["tracked"].setdefault(addr, {})["name"] = meta.get("name") or b.get("tokenName") or "Unknown"
+        state["tracked"].setdefault(addr, {})["symbol"] = meta.get("symbol") or b.get("tokenSymbol") or "???"
+        handle_and_track(addr, mcap)
+        # if not in posted boosts -> post single immediately
+        if addr not in state["posted"]["boost"]:
+            addr2, text = build_boost_card(b)
+            post_single("boost", addr2, text)
+            # mark posted for boosts
+            state["posted"]["boost"].insert(0, addr)
+            # keep length reasonable
+            state["posted"]["boost"] = state["posted"]["boost"][:MAX_LAST*4]
+            save_state()
+            new_items.append({"type":"boost","addr":addr,"name":state["tracked"][addr].get("name"), "symbol": state["tracked"][addr].get("symbol"), "price": meta.get("priceUsd") or b.get("priceUsd") or 0, "mcap": mcap})
+        # surge checks
+        check_and_post_surge(addr, mcap)
+    return new_items
+
+def process_ctos_once():
+    ctos = fetch_ctos(MAX_LAST)
+    if not ctos:
+        return []
+    new_items = []
+    for c in ctos:
+        addr = c.get("tokenAddress") or c.get("token") or c.get("address")
+        if not addr:
+            continue
+        meta = enrich_from_pairs(addr) or {}
+        mcap = float(meta.get("marketCap") or c.get("marketCap") or 0)
+        state["tracked"].setdefault(addr, {})["name"] = meta.get("name") or c.get("tokenName") or "Unknown"
+        state["tracked"].setdefault(addr, {})["symbol"] = meta.get("symbol") or c.get("tokenSymbol") or "???"
+        handle_and_track(addr, mcap)
+        if addr not in state["posted"]["cto"]:
+            addr2, text = build_cto_card(c)
+            post_single("cto", addr2, text)
+            state["posted"]["cto"].insert(0, addr)
+            state["posted"]["cto"] = state["posted"]["cto"][:MAX_LAST*4]
+            save_state()
+            new_items.append({"type":"cto","addr":addr,"name":state["tracked"][addr].get("name"), "symbol": state["tracked"][addr].get("symbol"), "price": meta.get("priceUsd") or c.get("priceUsd") or 0, "mcap": mcap})
+        check_and_post_surge(addr, mcap)
+    return new_items
+
+def process_profiles_once():
+    profs = fetch_profiles(MAX_LAST)
+    if not profs:
+        return []
+    new_items = []
+    for p in profs:
+        addr = p.get("tokenAddress") or p.get("token") or p.get("address")
+        if not addr:
+            continue
+        meta = enrich_from_pairs(addr) or {}
+        mcap = float(meta.get("marketCap") or p.get("marketCap") or 0)
+        state["tracked"].setdefault(addr, {})["name"] = meta.get("name") or p.get("tokenName") or "Unknown"
+        state["tracked"].setdefault(addr, {})["symbol"] = meta.get("symbol") or p.get("tokenSymbol") or "???"
+        handle_and_track(addr, mcap)
+        if addr not in state["posted"]["profile"]:
+            addr2, text = build_profile_card(p)
+            post_single("profile", addr2, text)
+            state["posted"]["profile"].insert(0, addr)
+            state["posted"]["profile"] = state["posted"]["profile"][:MAX_LAST*4]
+            save_state()
+            new_items.append({"type":"profile","addr":addr,"name":state["tracked"][addr].get("name"), "symbol": state["tracked"][addr].get("symbol"), "price": meta.get("priceUsd") or p.get("priceUsd") or 0, "mcap": mcap})
+        check_and_post_surge(addr, mcap)
+    return new_items
+
+def process_ads_once():
+    ads = fetch_ads(MAX_LAST)
+    if not ads:
+        return []
+    new_items = []
+    for a in ads:
+        addr = a.get("tokenAddress") or a.get("token") or a.get("address")
+        if not addr:
+            continue
+        meta = enrich_from_pairs(addr) or {}
+        mcap = float(meta.get("marketCap") or a.get("marketCap") or 0)
+        state["tracked"].setdefault(addr, {})["name"] = meta.get("name") or a.get("tokenName") or "Unknown"
+        state["tracked"].setdefault(addr, {})["symbol"] = meta.get("symbol") or a.get("tokenSymbol") or "???"
+        handle_and_track(addr, mcap)
+        if addr not in state["posted"]["ad"]:
+            addr2, text = build_ad_card(a)
+            post_single("ad", addr2, text)
+            state["posted"]["ad"].insert(0, addr)
+            state["posted"]["ad"] = state["posted"]["ad"][:MAX_LAST*4]
+            save_state()
+            new_items.append({"type":"ad","addr":addr,"name":state["tracked"][addr].get("name"), "symbol": state["tracked"][addr].get("symbol"), "price": meta.get("priceUsd") or a.get("priceUsd") or 0, "mcap": mcap})
+        check_and_post_surge(addr, mcap)
+    return new_items
+
+# ---------------- orchestration ----------------
+def build_30min_summary():
+    """Fetch latest across all types and post a combined 'last 5' sorted by recency (use timestamp fields when available)."""
+    # fetch full MAX_LAST each
+    boosts = fetch_boosts(MAX_LAST)
+    ctos = fetch_ctos(MAX_LAST)
+    profiles = fetch_profiles(MAX_LAST)
+    ads = fetch_ads(MAX_LAST)
+    items = []
+    def ts_of(x):
+        for k in ("timestamp","createdAt","paymentTimestamp","paidAt","time","date"):
+            if x.get(k):
+                try:
+                    v = int(x.get(k))
+                    if v > 1e12:
+                        return v/1000.0
+                    return v
+                except Exception:
+                    pass
+        return time.time()
+    def collect(list_of_objs, typ):
+        for o in list_of_objs:
+            addr = o.get("tokenAddress") or o.get("token") or o.get("address") or ""
+            meta = enrich_from_pairs(addr) or {}
+            items.append({
+                "type": typ,
+                "addr": addr,
+                "name": meta.get("name") or o.get("tokenName") or "Unknown",
+                "symbol": meta.get("symbol") or o.get("tokenSymbol") or "???",
+                "price": meta.get("priceUsd") or o.get("priceUsd") or 0,
+                "mcap": float(meta.get("marketCap") or o.get("marketCap") or 0),
+                "ts": ts_of(o)
+            })
+    collect(boosts, "boost")
+    collect(ctos, "cto")
+    collect(profiles, "profile")
+    collect(ads, "ad")
+    # sort by ts desc and dedupe preserving order
+    items_sorted = sorted(items, key=lambda i: i.get("ts",0), reverse=True)
+    seen = set(); final=[]
+    for it in items_sorted:
+        if it["addr"] and it["addr"] not in seen:
+            final.append(it)
+            seen.add(it["addr"])
+        if len(final) >= MAX_LAST:
+            break
+    if final:
+        post_combined_summary(final)
+        # update posted lists for those types/addresses
+        for it in final:
+            t = it.get("type")
+            a = it.get("addr")
+            if a and t in state["posted"]:
+                state["posted"][t].insert(0, a)
+                state["posted"][t] = state["posted"][t][:MAX_LAST*4]
+        save_state()
+
+# ---------------- commands (keep same simple commands) ----------------
+@bot.message_handler(commands=["start"])
+def cmd_start(m):
+    bot.reply_to(m, "🌿 Yo — I'm Greg, your Solana boost homie. Try /help if you're spaced.")
+
+@bot.message_handler(commands=["help"])
+def cmd_help(m):
+    bot.reply_to(m,
+        "🍃 Greg Commands:\n"
+        "/boost — show last boosted tokens\n"
+        "/cto — show last CTOs\n"
+        "/profile — show last token profiles (paid DEX)\n"
+        "/ad — show last ads\n"
+        "/last — show last 5 combined (fetch fresh)\n"
+        "/scan — manual scan now\n"
+        "/light — enable auto-post\n"
+        "/dark — disable auto-post\n"
+        "/help — this menu")
+
+@bot.message_handler(commands=["boost"])
+def cmd_boost(m):
+    boosts = fetch_boosts(MAX_LAST)
+    if not boosts:
+        bot.reply_to(m, "No boosts right now, dude.")
+        return
+    post_combined = []
+    for b in boosts:
+        addr, text = build_boost_card(b)
+        post_combined.append({"addr":addr,"type":"boost","name":None})
+    post_combined_summary(post_combined)
+
+@bot.message_handler(commands=["cto"])
+def cmd_cto(m):
+    ctos = fetch_ctos(MAX_LAST)
+    if not ctos:
+        bot.reply_to(m, "No CTOs right now, bro.")
+        return
+    post_combined = []
+    for c in ctos:
+        addr, text = build_cto_card(c)
+        post_combined.append({"addr":addr,"type":"cto","name":None})
+    post_combined_summary(post_combined)
+
+@bot.message_handler(commands=["profile"])
+def cmd_profile(m):
+    profs = fetch_profiles(MAX_LAST)
+    if not profs:
+        bot.reply_to(m, "No profiles right now.")
+        return
+    post_combined = []
+    for p in profs:
+        addr, text = build_profile_card(p)
+        post_combined.append({"addr":addr,"type":"profile","name":None})
+    post_combined_summary(post_combined)
+
+@bot.message_handler(commands=["ad"])
+def cmd_ad(m):
+    ads = fetch_ads(MAX_LAST)
+    if not ads:
+        bot.reply_to(m, "No ads right now.")
+        return
+    post_combined = []
+    for a in ads:
+        addr, text = build_ad_card(a)
+        post_combined.append({"addr":addr,"type":"ad","name":None})
+    post_combined_summary(post_combined)
+
+@bot.message_handler(commands=["last"])
+def cmd_last(m):
+    # on-demand combined summary (fresh)
+    bot.reply_to(m, "Fetching last items... 🍃")
+    build_30min_summary()
+    bot.reply_to(m, "Done — posted combined last-5.")
+
+@bot.message_handler(commands=["scan"])
+def cmd_scan(m):
+    bot.reply_to(m, "Alright man, manual scan now... 🍃")
+    # run immediate processors
+    process_boosts_once(); process_ctos_once(); process_profiles_once(); process_ads_once()
+    bot.reply_to(m, "Manual scan complete — posted any new items.")
+
+@bot.message_handler(commands=["light"])
+def cmd_light(m):
+    global AUTO_MODE
+    AUTO_MODE = True
+    bot.reply_to(m, "🌞 Greg lit — auto updates ON.")
+
+@bot.message_handler(commands=["dark"])
+def cmd_dark(m):
+    global AUTO_MODE
+    AUTO_MODE = False
+    bot.reply_to(m, "🌚 Greg nap — auto updates OFF.")
+
+# ---------------- background loop ----------------
+def background_loop():
+    load_state()
+    # initial startup posts (post last lists once)
+    try:
+        # do initial immediate fetch & post of last lists
+        boosts = fetch_boosts(MAX_LAST)
+        if boosts:
+            # post combined last-5 of boosts only (per your startup requirement previously)
+            items = []
+            for b in boosts:
+                addr = b.get("tokenAddress") or b.get("token") or b.get("address") or ""
+                meta = enrich_from_pairs(addr) or {}
+                items.append({"type":"boost","addr":addr,"name":meta.get("name"),"symbol":meta.get("symbol"), "price": meta.get("priceUsd") or b.get("priceUsd") or 0, "mcap": float(meta.get("marketCap") or b.get("marketCap") or 0)})
+            post_combined_summary(items)
+        ctos = fetch_ctos(MAX_LAST)
+        if ctos:
+            items=[]
+            for c in ctos:
+                addr = c.get("tokenAddress") or c.get("token") or c.get("address") or ""
+                meta = enrich_from_pairs(addr) or {}
+                items.append({"type":"cto","addr":addr,"name":meta.get("name"),"symbol":meta.get("symbol"), "price": meta.get("priceUsd") or c.get("priceUsd") or 0, "mcap": float(meta.get("marketCap") or c.get("marketCap") or 0)})
+            post_combined_summary(items)
+    except Exception as e:
+        log(f"startup post error: {e}")
+
+    last_30_ts = time.time()
+    while True:
+        try:
+            if AUTO_MODE:
+                # immediate scanning, posts singles when new
+                process_boosts_once()
+                process_ctos_once()
+                process_profiles_once()
+                process_ads_once()
+                # 30-minute combined summary (only every POST_30MIN)
+                if time.time() - last_30_ts >= POST_30MIN:
+                    last_30_ts = time.time()
+                    build_30min_summary()
+        except Exception as e:
+            log(f"background err: {e}")
+        time.sleep(SCAN_INTERVAL)
+
+if __name__ == "__main__":
+    t = threading.Thread(target=background_loop, daemon=True)
+    t.start()
+    log("Greg V4 booted. Staying chill 🌿")
+    bot.infinity_polling(timeout=60, long_polling_timeout=30)
